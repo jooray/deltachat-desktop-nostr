@@ -1,0 +1,750 @@
+# Delta Chat Desktop — Nostr Adaptation Specification
+
+> Experimental messenger demonstrating WebXDC to Nostr users, built by adapting Delta Chat Desktop's React frontend to communicate over Nostr instead of email.
+
+## Table of Contents
+
+- [1. Overview](#1-overview)
+- [2. Architecture](#2-architecture)
+- [3. Identity & Authentication](#3-identity--authentication)
+- [4. Contacts](#4-contacts)
+- [5. Direct Messaging](#5-direct-messaging)
+- [6. Group Messaging](#6-group-messaging)
+- [7. File Sharing](#7-file-sharing)
+- [8. WebXDC](#8-webxdc)
+- [9. Relay Management](#9-relay-management)
+- [10. Local Storage](#10-local-storage)
+- [11. Backend API Surface](#11-backend-api-surface)
+- [12. Event System](#12-event-system)
+- [13. Migration & Compatibility Notes](#13-migration--compatibility-notes)
+- [Appendix A: NIP Reference](#appendix-a-nip-reference)
+- [Appendix B: Resolved Decisions](#appendix-b-resolved-decisions)
+
+---
+
+## 1. Overview
+
+### Goal
+
+Replace Delta Chat's email/IMAP transport with Nostr, producing an experimental encrypted messenger that:
+
+- Uses Nostr keypairs for identity (NIP-01, NIP-19)
+- Sends encrypted DMs via NIP-17 gift wraps (NIP-44 + NIP-59)
+- Supports NIP-46 remote signing (Amber, nsecBunker)
+- Runs WebXDC apps over Nostr DMs
+- Hosts files on Blossom servers (BUD-01)
+
+### Non-Goals
+
+- Full Nostr social client (no feed, no long-form posts)
+- Backwards compatibility with email-based Delta Chat
+- Public channels or NIP-28 chat rooms
+
+### Design Principles
+
+1. **Minimize frontend changes** — implement a Nostr backend that matches Delta Chat Core's JSON-RPC API shape, so the React UI works with minimal modification.
+2. **Reuse existing abstractions** — the `Runtime` interface and `BackendRemote` RPC layer remain unchanged; only the backend behind them is swapped.
+3. **Privacy by default** — all messages are NIP-17 gift-wrapped; metadata is minimized.
+
+---
+
+## 2. Architecture
+
+### Current Architecture (Email)
+
+```
+React Frontend → BackendRemote (JSON-RPC) → Delta Chat Core (Rust, stdio)
+                                                ↓
+                                          IMAP/SMTP servers
+```
+
+### Target Architecture (Nostr)
+
+```
+React Frontend → BackendRemote (JSON-RPC) → Nostr Backend (TypeScript)
+                                                ↓
+                                          Nostr Relays (WebSocket)
+                                          Blossom Servers (HTTP)
+```
+
+The **Nostr Backend** is a new package (`packages/target-nostr` or `packages/nostr-backend`) that:
+
+1. Implements the same JSON-RPC interface that `BackendRemote` expects (matching `BaseDeltaChat`)
+2. Translates RPC calls into Nostr protocol operations
+3. Manages relay connections, event subscriptions, and local state
+4. Emits the same event types the frontend subscribes to
+
+### Component Breakdown
+
+| Component | Responsibility |
+|-----------|---------------|
+| **Nostr RPC Server** | JSON-RPC endpoint matching Delta Chat Core's method signatures |
+| **Key Manager** | NIP-46 remote signing, local key storage, session management |
+| **Relay Pool** | WebSocket connections to relays, subscription management (NIP-01, NIP-65) |
+| **Message Processor** | NIP-17 encrypt/decrypt, NIP-59 gift wrap/unwrap, NIP-44 crypto |
+| **Contact Manager** | NIP-02 contact list, profile metadata (kind 0), relay discovery |
+| **Storage Layer** | Local persistence of messages, chats, contacts, settings |
+| **File Manager** | Blossom upload/download, AES-GCM encrypt/decrypt for attachments |
+| **WebXDC Bridge** | WebXDC status updates encoded as NIP-17 messages with custom tags |
+
+### Runtime Integration
+
+The existing `Runtime` interface does not need changes. The Nostr backend plugs in where Delta Chat Core's stdio RPC server currently sits. For the **browser target**, the Nostr backend runs in the same process (or a Web Worker). For **Electron**, it can run in the main process or a hidden renderer.
+
+---
+
+## 3. Identity & Authentication
+
+### Nostr Keypairs
+
+Each "account" in the UI corresponds to a Nostr keypair:
+
+- **Public key** (`npub` / hex) — the user's identity, analogous to an email address
+- **Private key** (`nsec` / hex) — used for signing and decryption
+
+The backend maps these to Delta Chat's account model:
+
+| Delta Chat Concept | Nostr Equivalent |
+|-------------------|-----------------|
+| Account ID | Numeric ID (local, auto-incremented) |
+| Email address (`addr`) | `npub` (bech32) or hex pubkey |
+| Display name | Kind 0 metadata `name` field |
+| Profile image | Kind 0 metadata `picture` field |
+| Status text | Kind 0 metadata `about` field |
+
+### NIP-46 Remote Signing
+
+Users authenticate via NIP-46 rather than entering an nsec directly. Two UX flows are supported:
+
+#### Flow A: QR Code (for mobile signers like Amber)
+
+1. Backend generates a `nostrconnect://` URI containing:
+   - `client-pubkey` (ephemeral keypair generated by the backend)
+   - `relay` parameters (1-2 relays for the NIP-46 session)
+   - `secret` (random string for connection verification)
+   - `perms` — requested permissions: `nip44_encrypt,nip44_decrypt,sign_event:13,sign_event:14,sign_event:1059`
+   - `name` — "Delta Chat Nostr"
+2. URI is rendered as a QR code in the login screen
+3. User scans with Amber or another NIP-46 signer
+4. Signer sends `connect` response event (kind 24133) to the specified relays
+5. Backend validates the `secret` in the response
+6. Backend calls `get_public_key` to learn the user's actual pubkey
+7. Session established — all subsequent signing goes through NIP-46
+
+#### Flow B: Bunker URL Paste (for desktop signers like nsecBunker)
+
+1. User obtains a `bunker://` URL from their signer application
+2. User pastes the URL into the login screen
+3. Backend parses the URL to extract `remote-signer-pubkey` and relay list
+4. Backend sends `connect` request (kind 24133) to the signer
+5. Signer responds with `ack` or the required secret
+6. Backend calls `get_public_key` to learn the user's pubkey
+7. Session established
+
+#### Session Persistence
+
+- The `client-keypair` and `remote-signer-pubkey` are stored locally so the NIP-46 session persists across app restarts
+- On startup, the backend sends a `ping` to verify the signer is still reachable
+- If the signer is unreachable, the UI shows a "signer disconnected" state (mapped to the existing connectivity indicator)
+
+#### Relay Switching
+
+After establishing a connection, the backend should call `switch_relays` to let the remote signer choose its preferred relays for ongoing communication (per NIP-46 spec).
+
+---
+
+## 4. Contacts
+
+### Contact List (NIP-02)
+
+The user's contact list is stored as a kind 3 event (NIP-02):
+
+```json
+{
+  "kind": 3,
+  "tags": [
+    ["p", "<pubkey-hex>", "<relay-url>", "<petname>"],
+    ["p", "<pubkey-hex>", "<relay-url>", "<petname>"]
+  ],
+  "content": ""
+}
+```
+
+#### Mapping to Delta Chat Contacts
+
+| Delta Chat Field | Source |
+|-----------------|--------|
+| `contact.id` | Local auto-incremented ID |
+| `contact.address` | Hex pubkey (or `npub` for display) |
+| `contact.displayName` | Kind 0 `name` from contact's metadata, or NIP-02 petname |
+| `contact.authName` | Kind 0 `name` (the name the contact set for themselves) |
+| `contact.profileImage` | Kind 0 `picture` URL → downloaded and cached locally |
+| `contact.status` | Kind 0 `about` |
+| `contact.isVerified` | Always `true` (Nostr keys are self-authenticating) |
+
+#### Operations
+
+- **Add contact**: Add `["p", pubkey]` tag to kind 3 event, publish
+- **Remove contact**: Remove the tag, publish updated kind 3
+- **Rename contact**: Update the petname in the `p` tag
+- **Block contact**: Local-only flag (no Nostr equivalent); blocked contacts' gift wraps are silently dropped
+- **Lookup by address**: Search local contact list or query relays for kind 0 matching the pubkey
+
+### Profile Metadata (Kind 0)
+
+The backend subscribes to kind 0 events for all contacts and caches them locally. When a contact updates their profile, the backend emits a `ContactsChanged` event.
+
+Own profile is published as a kind 0 event:
+
+```json
+{
+  "kind": 0,
+  "content": "{\"name\":\"Alice\",\"about\":\"Hello\",\"picture\":\"https://...\"}"
+}
+```
+
+#### Profile Editing Safety
+
+Profile editing (name, avatar, about) is **only allowed for locally generated keypairs**. For NIP-46 remote signer accounts, the profile is read-only — the app must never publish kind 0 events for these accounts, as doing so could corrupt the user's main Nostr identity which may be shared across many clients.
+
+---
+
+## 5. Direct Messaging
+
+### Protocol: NIP-17 (Private Direct Messages)
+
+All 1:1 messages use NIP-17's gift-wrap scheme:
+
+1. Create an unsigned **rumor** (kind 14 for text, kind 15 for files)
+2. Encrypt the rumor into a **seal** (kind 13) using NIP-44, signed by the sender
+3. Encrypt the seal into a **gift wrap** (kind 1059) using a random ephemeral key
+4. Publish the gift wrap to the recipient's preferred DM relays (kind 10050)
+5. Also publish a copy wrapped for the sender (for multi-device sync)
+
+### Message Structure (Kind 14)
+
+```json
+{
+  "kind": 14,
+  "pubkey": "<sender-pubkey>",
+  "created_at": 1234567890,
+  "tags": [
+    ["p", "<recipient-pubkey>", "<relay-url>"],
+    ["e", "<parent-msg-id>", "<relay-url>"]
+  ],
+  "content": "Hello!"
+}
+```
+
+### Mapping to Delta Chat Messages
+
+| Delta Chat Field | NIP-17 Source |
+|-----------------|--------------|
+| `message.id` | Local auto-incremented ID (rumor `id` stored as metadata) |
+| `message.chatId` | Derived from the set of `pubkey` + `p` tags (chat room identity) |
+| `message.fromContactId` | Looked up from seal's `pubkey` |
+| `message.timestamp` | Rumor's `created_at` |
+| `message.text` | Rumor's `content` |
+| `message.state` | `Fresh` on receive; `Delivered` after gift wrap published to relay |
+| `message.showPadlock` | Always `true` (NIP-17 is always encrypted) |
+| `message.viewType` | `'Text'` for kind 14, `'File'`/`'Image'`/etc. for kind 15 |
+| `message.quotedMessageId` | From `e` tag (reply parent) |
+
+### Receiving Messages
+
+1. Subscribe to kind 1059 events tagged with the user's pubkey on their DM relays (kind 10050)
+2. Decrypt the gift wrap using the user's private key (via NIP-46 `nip44_decrypt`)
+3. Verify the seal's pubkey matches the rumor's pubkey
+4. Extract the kind 14/15 rumor
+5. Create or find the chat based on the participant set
+6. Persist the message locally
+7. Emit `IncomingMsg` event
+
+### Sending Messages
+
+1. Construct an unsigned kind 14 rumor with the message content and recipient `p` tags
+2. For each recipient (and self):
+   a. Create a seal (kind 13): NIP-44 encrypt the rumor using sender's key → recipient's key
+   b. Create a gift wrap (kind 1059): NIP-44 encrypt the seal using a random ephemeral key → recipient's key
+   c. Publish to the recipient's DM relays
+3. Persist the message locally with state `Delivered`
+4. Emit `MsgsChanged` event
+
+### Reactions
+
+Reactions use kind 7 events inside NIP-17 gift wraps (per NIP-17 spec). The rumor:
+
+```json
+{
+  "kind": 7,
+  "tags": [
+    ["p", "<recipient-pubkey>"],
+    ["e", "<reacted-message-id>"]
+  ],
+  "content": "👍"
+}
+```
+
+Mapped to Delta Chat's `message.reactions` field.
+
+### Read Receipts
+
+Not natively supported by NIP-17. Options:
+
+1. **Skip** — no read receipts (simplest, most private)
+2. **Custom kind** — send a kind 14 with a `["read", "<msg-id>"]` tag inside a gift wrap
+
+**Decision**: Start with option 1 (no read receipts). Can be added later.
+
+### Disappearing Messages
+
+NIP-17 supports disappearing messages via `expiration` tags on gift wraps. Map to Delta Chat's `setChatEphemeralTimer` / `getChatEphemeralTimer`:
+
+```json
+{
+  "kind": 1059,
+  "tags": [
+    ["p", "<recipient>"],
+    ["expiration", "1700000000"]
+  ]
+}
+```
+
+### Message Ordering
+
+Messages are ordered by the rumor's `created_at` timestamp. NIP-17 recommends randomizing `created_at` on seals and gift wraps (for metadata protection), but the rumor's timestamp is the canonical ordering value. Minor clock skew between sender and recipient may cause slight ordering glitches — this is accepted as a known trade-off; no correction is applied.
+
+### Offline Message Queue
+
+If a gift wrap cannot be delivered (recipient's DM relays are down), the backend queues the message locally and retries with exponential backoff:
+
+1. Message is stored locally with state `Pending`
+2. UI shows a 'pending' indicator (clock icon or similar)
+3. Backend retries delivery with exponential backoff (e.g., 5s, 10s, 30s, 1m, 5m, 15m)
+4. On successful relay acceptance, state transitions to `Delivered` and `MsgDelivered` event is emitted
+5. If all retries are exhausted, state transitions to `Failed` and `MsgFailed` event is emitted; user can manually retry
+
+### Multi-Device Sync
+
+Multi-device sync (e.g., syncing read state across devices) is out of scope for v1. Each device tracks its own read state locally. NIP-17 already sends a gift-wrapped copy of each outgoing message to the sender's own relays, so message history is available on other devices, but read/unread state is device-local.
+
+---
+
+## 6. Group Messaging
+
+### NIP-17 Group Chats
+
+NIP-17 defines group chats as the set of all `pubkey` + `p` tags. A message sent to multiple recipients creates a group room. If the member set changes, it's a new room.
+
+#### Mapping to Delta Chat Groups
+
+| Delta Chat Concept | NIP-17 Equivalent |
+|-------------------|-------------------|
+| Group chat | Set of `pubkey` + `p` tags |
+| Group name | `subject` tag in kind 14 messages |
+| Add member | New `p` tag → creates new room (NIP-17 behavior) |
+| Remove member | Omit `p` tag → creates new room |
+| Group avatar | Custom tag `["group-image", "<url>"]` in a kind 14 |
+| Admin controls | None (NIP-17 has no moderation) |
+
+#### Chat ID Stability
+
+When the member set changes (add/remove member), NIP-17 technically creates a "new room" (different participant set). However, the backend keeps the **local `chat_id` stable** — the same chat continues in the UI. The backend tracks the evolving member set internally and updates which pubkeys receive gift wraps, but the user sees one continuous conversation.
+
+#### Chat Naming
+
+Group chat names use the NIP-17 `subject` tag. Any member can rename the group by sending a kind 14 message with an updated `["subject", "<new name>"]` tag — similar to Delta Chat's email subject-based group naming. For 1:1 chats, the chat name is derived from the contact's display name (kind 0 `name` or NIP-02 petname).
+
+#### Limitations
+
+- **No admin roles**: Any participant can rename the group or "add" members.
+- **Scalability**: NIP-17 is designed for small groups. The spec warns against >100 members since each message requires a separate gift wrap per recipient.
+
+#### Group Chat Operations
+
+1. `createGroupChat(accountId, name, contacts)`:
+   - Record the member set locally
+   - Send an initial kind 14 with `["subject", name]` to all members
+2. `addContactToChat(accountId, chatId, contactId)`:
+   - Create new member set, send a new kind 14 announcing the change
+   - Internally create a new "room" but present it as the same chat to the user
+3. `removeContactFromChat(accountId, chatId, contactId)`:
+   - Same approach — new member set, new room, same UI chat
+4. `setChatName(accountId, chatId, name)`:
+   - Send kind 14 with updated `["subject", name]` tag
+
+---
+
+## 7. File Sharing
+
+### Protocol: NIP-17 Kind 15 + Blossom (BUD-01)
+
+File messages use NIP-17's kind 15 event format with encrypted files hosted on Blossom servers.
+
+### Upload Flow
+
+1. Generate a random AES-256-GCM key and nonce
+2. Encrypt the file with AES-GCM
+3. Compute SHA-256 of the encrypted file
+4. Upload to a Blossom server via BUD-01 HTTP PUT
+5. Construct a kind 15 rumor:
+
+```json
+{
+  "kind": 15,
+  "tags": [
+    ["p", "<recipient-pubkey>"],
+    ["file-type", "image/jpeg"],
+    ["encryption-algorithm", "aes-gcm"],
+    ["decryption-key", "<hex-key>"],
+    ["decryption-nonce", "<hex-nonce>"],
+    ["x", "<sha256-of-encrypted-file>"],
+    ["ox", "<sha256-of-original-file>"],
+    ["size", "123456"],
+    ["dim", "1920x1080"],
+    ["blurhash", "<blurhash-string>"]
+  ],
+  "content": "https://blossom.example.com/<sha256-hash>"
+}
+```
+
+6. Gift-wrap and publish to recipients (same as text messages)
+
+### Download Flow
+
+1. Receive and unwrap the kind 15 message
+2. Download the encrypted blob from the URL in `content`
+3. Verify SHA-256 matches the `x` tag
+4. Decrypt with AES-GCM using the `decryption-key` and `decryption-nonce` tags
+5. Cache the decrypted file locally
+
+### Blossom Server Selection
+
+- Users configure one or more Blossom server URLs in settings
+- The backend tries servers in order; falls back if one is unreachable
+- Default servers TBD (could use well-known public Blossom instances)
+
+### Blossom Authentication
+
+Blossom servers that require authentication use Nostr-signed HTTP Authorization headers (per BUD-01). The backend signs these auth events via NIP-46's `sign_event` method, so uploads work seamlessly with both local keys and remote signers.
+
+### Mapping to Delta Chat
+
+| Delta Chat Field | Kind 15 Source |
+|-----------------|---------------|
+| `message.viewType` | Derived from `file-type` tag (image/* → `'Image'`, video/* → `'Video'`, etc.) |
+| `message.file` | Local path to decrypted cached file |
+| `message.fileName` | Extracted from URL or a custom tag |
+
+---
+
+## 8. WebXDC
+
+### Overview
+
+WebXDC apps are collaborative mini-applications (games, polls, editors) that run inside the chat. In Delta Chat, they're distributed as `.xdc` files (zip archives) and exchange state via "status updates."
+
+### Distribution
+
+WebXDC `.xdc` files are sent as file messages (kind 15) with `file-type` of `application/webxdc+zip`.
+
+### Status Updates
+
+In Delta Chat, WebXDC status updates are sent as special messages attached to the original WebXDC message. For Nostr, we encode them as kind 14 messages with a custom tag inside NIP-17 gift wraps:
+
+```json
+{
+  "kind": 14,
+  "tags": [
+    ["p", "<recipient-pubkey>"],
+    ["webxdc-update", "<original-webxdc-msg-id>"]
+  ],
+  "content": "{\"payload\":{...},\"info\":\"Player moved\",\"summary\":\"Game in progress\"}"
+}
+```
+
+- The `webxdc-update` tag links the update to the original WebXDC message (the kind 15 that delivered the `.xdc` file) by its **rumor ID** — a deterministic SHA-256 hash, so all participants compute the same ID independently
+- The `content` is a JSON-encoded WebXDC status update object
+- Updates are gift-wrapped and sent to all participants in the chat
+
+### WebXDC Bridge Implementation
+
+The backend maps WebXDC API calls to Nostr operations:
+
+| WebXDC API | Backend Action |
+|-----------|---------------|
+| `sendUpdate(update, description)` | Create kind 14 with `webxdc-update` tag, gift-wrap to all chat participants |
+| `setUpdateListener(callback)` | Subscribe to incoming kind 14 messages with matching `webxdc-update` tag |
+| `sendToChat` (sharing) | Forward WebXDC file as kind 15 to another chat |
+
+### Realtime Data
+
+WebXDC realtime data (low-latency ephemeral updates) can use the same kind 14 + `webxdc-update` mechanism with an additional `["ephemeral", "true"]` tag. The backend should not persist ephemeral updates.
+
+---
+
+## 9. Relay Management
+
+### Relay Discovery
+
+The backend maintains relay lists from multiple sources:
+
+1. **User's relay list** (NIP-65, kind 10002): Read/write relays for general use
+2. **User's DM relay list** (NIP-17, kind 10050): Preferred relays for receiving DMs
+3. **Contact relay hints**: `p` tag relay hints in NIP-02 contact lists
+4. **Hardcoded defaults**: Fallback relays for bootstrapping
+
+### Kind 10002 (NIP-65) — General Relay List
+
+```json
+{
+  "kind": 10002,
+  "tags": [
+    ["r", "wss://relay1.example.com", "read"],
+    ["r", "wss://relay2.example.com", "write"],
+    ["r", "wss://relay3.example.com"]
+  ]
+}
+```
+
+### Kind 10050 (NIP-17) — DM Relay List
+
+```json
+{
+  "kind": 10050,
+  "tags": [
+    ["relay", "wss://inbox.example.com"],
+    ["relay", "wss://dm-relay.example.com"]
+  ]
+}
+```
+
+### Relay Strategy
+
+- **Sending DMs**: Publish gift wraps to recipient's kind 10050 relays. If no kind 10050 found, fall back to their kind 10002 read relays.
+- **Receiving DMs**: Subscribe to kind 1059 on own kind 10050 relays.
+- **Publishing metadata**: Publish kind 0, kind 2, kind 3, kind 10002, kind 10050 to own kind 10002 write relays.
+- **Fetching contact metadata**: Query contact's kind 10002 read relays, or fall back to default relays.
+
+### Relay Authentication (NIP-42)
+
+NIP-42 AUTH is out of scope for v1. The app only connects to relays that do not require authentication. Relays that send an AUTH challenge are treated as unsupported and skipped in favor of the next relay in the list.
+
+### Connection Management
+
+- Maintain a pool of WebSocket connections to active relays
+- Reconnect with exponential backoff on disconnection
+- Map relay connectivity to Delta Chat's `ConnectivityChanged` events
+- The `getConnectivity(accountId)` RPC should report overall relay health
+
+---
+
+## 10. Local Storage
+
+### Storage Requirements
+
+The Nostr backend must persist:
+
+1. **Accounts**: Keypair references, NIP-46 session data, profile metadata
+2. **Contacts**: Pubkeys, petnames, cached kind 0 metadata, block list
+3. **Chats**: Member sets (defining the room), names, settings, visibility
+4. **Messages**: Decrypted rumor content, timestamps, state, file references
+5. **Relay configuration**: User's relay lists, per-contact relay hints
+6. **Nostr event IDs**: Mapping between local IDs and Nostr event IDs (for deduplication)
+7. **WebXDC state**: Status updates per WebXDC instance
+8. **Settings**: Desktop settings, per-account config
+
+### Storage Backend
+
+Use an embedded database suitable for the target platform:
+
+- **Electron**: SQLite via `better-sqlite3` (consistent with Delta Chat Core's approach)
+- **Browser**: IndexedDB
+- **Tauri**: SQLite via Tauri's SQL plugin
+
+### ID Mapping
+
+Delta Chat's frontend expects numeric IDs for everything (accounts, chats, contacts, messages). The backend maintains a bidirectional mapping:
+
+| Local (numeric) | Nostr (string) |
+|-----------------|----------------|
+| Account ID 1 | `npub1abc...` (hex pubkey) |
+| Contact ID 42 | `<hex pubkey>` |
+| Message ID 1337 | `<event id hex>` (rumor id) |
+| Chat ID 5 | Hash of sorted participant pubkeys |
+
+---
+
+## 11. Backend API Surface
+
+The Nostr backend must implement the JSON-RPC methods that `BackendRemote` calls. Below are the critical method groups with Nostr-specific behavior.
+
+### Account Management
+
+| Method | Nostr Behavior |
+|--------|---------------|
+| `addAccount()` | Create local account record, initiate NIP-46 login flow |
+| `removeAccount(id)` | Delete local data, disconnect NIP-46 session |
+| `getAllAccounts()` | Return locally stored account list |
+| `selectAccount(id)` | Switch active relay subscriptions |
+| `getAccountInfo(id)` | Return cached kind 0 metadata |
+| `isConfigured(id)` | `true` if NIP-46 session is established |
+
+### Chat Operations
+
+| Method | Nostr Behavior |
+|--------|---------------|
+| `createChatByContactId(acct, contactId)` | Create local chat record for 1:1 with the contact's pubkey |
+| `createGroupChat(acct, name, contacts)` | Create local record, send initial kind 14 with `subject` tag |
+| `getFullChatById(acct, chatId)` | Return chat metadata from local storage |
+| `getChatlistEntries(acct, query)` | Query local chat list, optionally filter by name |
+| `deleteChat(acct, chatId)` | Delete local records (messages are on relays forever) |
+| `acceptChat(acct, chatId)` | Move from contact requests to active chats |
+
+### Message Operations
+
+| Method | Nostr Behavior |
+|--------|---------------|
+| `sendMsg(acct, chatId, msg)` | Construct rumor → seal → gift wrap → publish to relays |
+| `getMessage(acct, msgId)` | Return from local storage |
+| `getMessageListItems(acct, chatId, ...)` | Paginated query of local message store |
+| `deleteMessages(acct, msgIds)` | Delete locally (optionally publish NIP-09 deletion) |
+| `sendReaction(acct, msgId, emoji)` | Send kind 7 reaction inside gift wrap |
+
+### Contact Operations
+
+| Method | Nostr Behavior |
+|--------|---------------|
+| `getContact(acct, id)` | Return from local cache |
+| `createContact(acct, addr, name)` | Parse `npub`/hex, fetch kind 0, add to kind 3, publish |
+| `deleteContact(acct, id)` | Remove from kind 3, publish |
+| `blockContact(acct, id)` | Local flag, drop incoming gift wraps from this pubkey |
+| `lookupContactIdByAddr(acct, addr)` | Search local contacts by pubkey |
+
+### Configuration
+
+| Method | Nostr Behavior |
+|--------|---------------|
+| `getConfig(acct, key)` | Read from local config store |
+| `setConfig(acct, key, value)` | Write to local config store |
+| `startIo(acct)` | Connect to relays, start subscriptions |
+| `stopIo(acct)` | Disconnect from relays |
+
+### Methods That Return Static/Stub Values
+
+Some Delta Chat Core methods are email-specific and can return static values:
+
+- `getChatEncryptionInfo` → "All messages are end-to-end encrypted (NIP-44)"
+- `getContactEncryptionInfo` → Static Nostr encryption info
+- `getSystemInfo` → Backend version, relay count
+- `secureJoin` → Not applicable (Nostr keys are inherently verified)
+
+---
+
+## 12. Event System
+
+The backend must emit events matching the types the frontend subscribes to:
+
+| Event | When to Emit |
+|-------|-------------|
+| `IncomingMsg` | New gift wrap decrypted and stored |
+| `IncomingMsgBunch` | Batch of messages received (e.g., on initial sync) |
+| `MsgsChanged` | Message state changed (sent, delivered) |
+| `MsgsNoticed` | Messages marked as read locally |
+| `ChatModified` | Chat name/settings changed |
+| `ChatlistChanged` | Chat list order changed |
+| `ContactsChanged` | Contact metadata updated (kind 0 change) |
+| `MsgDelivered` | Gift wrap accepted by at least one relay |
+| `MsgFailed` | Gift wrap rejected by all relays |
+| `ConnectivityChanged` | Relay connection state changed |
+| `ConfigureProgress` | NIP-46 login progress |
+| `SelfavatarChanged` | Own kind 0 `picture` changed |
+| `WebxdcStatusUpdate` | Incoming WebXDC status update |
+| `WebxdcRealtimeData` | Incoming ephemeral WebXDC data |
+| `AccountsChanged` | Account added/removed |
+
+---
+
+## 13. Migration & Compatibility Notes
+
+### Frontend Changes Expected
+
+While the goal is minimal frontend changes, some areas will need adaptation:
+
+1. **Login screen**: Replace email/password form with NIP-46 QR code + bunker URL input
+2. **Contact address display**: Show `npub` instead of email addresses
+3. **Encryption indicators**: Simplify — everything is always encrypted
+4. **Connectivity indicator**: Map relay health to the existing connected/connecting/disconnected states
+5. **Settings**: Add relay configuration, Blossom server configuration
+6. **Verification UI**: Simplify or remove — Nostr keys don't need separate verification
+
+### Contact Request UX
+
+When a new person sends a DM, the backend checks the user's kind 3 (NIP-02) follow list:
+
+- **Sender is in follow list** → message appears directly in the chat list (accepted contact)
+- **Sender is NOT in follow list** → message appears as a "contact request" that the user must accept or reject before it enters the chat list
+
+This maps to Delta Chat's existing contact request flow (`acceptChat` / `blockContact`).
+
+### What Stays the Same
+
+- Chat list, message list, message bubbles, reactions
+- Group chat UI (create, rename, manage members)
+- WebXDC app launcher and status update handling
+- File sharing UI (image/video/document previews)
+- Search, archive, pin, mute functionality
+- Multi-account support
+- Notification system
+
+### Phased Implementation
+
+1. **Phase 1**: NIP-46 login + NIP-02 contacts + kind 0 profiles
+2. **Phase 2**: NIP-17 DMs (send + receive) with local storage
+3. **Phase 3**: Group chats, reactions
+4. **Phase 4**: File sharing via Blossom
+5. **Phase 5**: WebXDC support
+6. **Phase 6**: Polish — disappearing messages, relay management UI, settings
+
+---
+
+## Appendix A: NIP Reference
+
+All referenced NIPs are stored in `specs/nips/` for offline reference.
+
+| NIP | Title | Usage |
+|-----|-------|-------|
+| [NIP-01](nips/NIP-01.md) | Basic Protocol | Event structure, relay communication, subscriptions |
+| [NIP-02](nips/NIP-02.md) | Follow List | Contact list storage (kind 3) |
+| [NIP-10](nips/NIP-10.md) | Text Note References | Reply threading (`e` and `p` tags) |
+| [NIP-17](nips/NIP-17.md) | Private Direct Messages | Encrypted DM protocol (kind 14, 15, 1059) |
+| [NIP-19](nips/NIP-19.md) | bech32-encoded Entities | `npub`, `nsec`, `note` encoding for display |
+| [NIP-44](nips/NIP-44.md) | Encrypted Payloads | Versioned encryption (ChaCha20 + HMAC-SHA256) |
+| [NIP-46](nips/NIP-46.md) | Nostr Remote Signing | NIP-46 bunker protocol for key management |
+| [NIP-59](nips/NIP-59.md) | Gift Wrap | Rumor → Seal → Gift Wrap layered encryption |
+| [NIP-65](nips/NIP-65.md) | Relay List Metadata | User's preferred relays (kind 10002) |
+
+### Additional Protocols
+
+| Protocol | Usage |
+|----------|-------|
+| BUD-01 (Blossom) | HTTP file hosting for encrypted attachments |
+
+---
+
+## Appendix B: Resolved Decisions
+
+All original open questions have been resolved and incorporated into the spec body. Summary for reference:
+
+| # | Question | Decision | Spec Section |
+|---|----------|----------|-------------|
+| 1 | Multi-device sync | Out of scope for v1 — each device tracks its own read state locally | §5 Multi-Device Sync |
+| 2 | Message ordering | Trust rumor `created_at` as-is, accept minor clock skew glitches | §5 Message Ordering |
+| 3 | Relay authentication (NIP-42) | Out of scope for v1 — only connect to relays that don't require AUTH | §9 Relay Authentication |
+| 4 | Blossom server authentication | Sign BUD-01 auth headers via NIP-46's `sign_event` | §7 Blossom Authentication |
+| 5 | Offline messages | Queue locally + retry with exponential backoff, show 'pending' state | §5 Offline Message Queue |
+| 6 | Group chat migration | Keep local `chat_id` stable when members change, update member set internally | §6 Chat ID Stability |
+| 7 | WebXDC message ID stability | Rumor ID (deterministic SHA-256 hash) is sufficient — all participants compute the same ID | §8 Status Updates |
+| 8 | Profile picture hosting | Blossom by default + accept any URL, but only allow profile editing for locally generated keypairs (read-only for NIP-46 accounts) | §3 Profile Editing Safety |
+| 9 | Contact request UX | Check sender against kind 3 follow list — in list → chat, not in list → contact request | §13 Contact Request UX |
+| 10 | Chat naming | NIP-17 `subject` tag as group name, any member can update | §6 Chat Naming |
