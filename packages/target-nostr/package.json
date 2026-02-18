@@ -1,0 +1,22 @@
+{
+  "private": true,
+  "name": "@deltachat-desktop/target-nostr",
+  "type": "module",
+  "version": "0.0.1",
+  "license": "GPL-3.0-or-later",
+  "description": "Experimental Nostr backend implementation matching Delta Chat Desktop JSON-RPC surface",
+  "scripts": {
+    "build": "tsc --project tsconfig.json",
+    "check:types": "tsc --noEmit --project tsconfig.json"
+  },
+  "dependencies": {
+    "@deltachat-desktop/runtime-interface": "link:../runtime",
+    "@deltachat-desktop/shared": "link:../shared",
+    "eventemitter3": "^5.0.1",
+    "nostr-tools": "^2.7.1"
+  },
+  "devDependencies": {
+    "@types/node": "catalog:",
+    "typescript": "catalog:"
+  }
+}
