@@ -1,3 +1,5 @@
+> **Archived — not continuing.** This was an exploration of a Nostr transport for Delta Chat Desktop: a draft scaffold under `packages/target-nostr` on the existing JSON-RPC surface, with no integration wiring. I stopped work on it and do not plan to continue. The code is on `main` and in the closed pull request #1 if anyone wants to pick it up.
+
 [![code style: prettier](https://img.shields.io/badge/code_style-prettier-ff69b4.svg?style=flat-square)](https://github.com/prettier/prettier)
 
 # Delta Chat Desktop <a id="deltachat-desktop"></a>
